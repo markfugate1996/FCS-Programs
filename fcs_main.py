@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fcs_reader import load_dataset, FCSData
+from fcs_reader import load_dataset, load_datasets, FCSData
 import fcs_plot
 import fcs_lifetime
 import fcs_corr
@@ -78,11 +78,52 @@ def _unique_key(path: Path) -> str:
         i += 1
 
 
+def _same_source(d, path: Path) -> bool:
+    """
+    True when workspace dataset *d* came out of the file at *path*.
+
+    Checked against ``source_path`` rather than ``filepath`` because a well
+    of a multi-well file carries a per-well name that exists only in the
+    workspace, and no file of that name is on disk.  Datasets predating the
+    field (and .ifx lifetime decays, which have no source_path) fall back to
+    ``filepath``, which for them is the real file.
+    """
+    src = getattr(d, "source_path", None) or getattr(d, "filepath", None)
+    if src is None:
+        return False
+    try:
+        return Path(src).resolve() == path.resolve()
+    except OSError:
+        return False
+
+
 def _add_file(path: Path) -> str:
-    key = _unique_key(path)
-    if key not in workspace:
-        workspace[key] = load_dataset(path)
-    return key
+    """
+    Add every dataset *path* holds to the workspace; return the last key.
+
+    One file no longer means one dataset.  A file written by the
+    instrument's well-scanning function holds a whole plate run, and each
+    well becomes a workspace entry of its own named ``<stem>_<n>.fcs``, so
+    every analysis, batch and export path downstream treats a well exactly
+    as it treats a single-well file.
+
+    The already-loaded check is on the SOURCE file, not the key: the per-well
+    keys cannot be known without reading the file, and re-reading a
+    well-scanning file just to rediscover names already in the workspace
+    would stall the GUI for hundreds of megabytes of no reason.
+    """
+    loaded = [k for k, d in workspace.items() if _same_source(d, path)]
+    if loaded:
+        return loaded[-1]
+
+    last = None
+    for d in load_datasets(path):
+        key = _unique_key(d.filepath)
+        workspace[key] = d
+        last = key
+    if last is None:
+        raise ValueError(f"{path.name} holds no datasets.")
+    return last
 
 
 def _remove_file(key: str):
@@ -126,6 +167,13 @@ def _file_summary(d) -> str:
         f"{d.filepath.name}",
         f"  Duration : {d.duration_s:.2f} s",
     ]
+    # Say which well this is and which file it came out of: the name
+    # carries the index but not the plate run it belongs to, and the
+    # file it names is not one that exists on disk.
+    if getattr(d, "well_count", 1) > 1:
+        _src = getattr(d, "source_path", None)
+        lines.append(f"  Well     : {d.well_index} of {d.well_count}"
+                     + (f"   (from {Path(_src).name})" if _src else ""))
     for ch in channels:
         n_ph = len(d.ch1_deltas if ch == 1 else d.ch2_deltas)
         cps  = d.count_rate_ch1_hz if ch == 1 else d.count_rate_ch2_hz

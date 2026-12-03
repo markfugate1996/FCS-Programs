@@ -47,6 +47,41 @@ as ``channels == (1, 2)`` with zero photons on that channel.  The reader
 does not downgrade it to single-channel — whether a silent detector means
 a broken PMT or an empty sample is the user's judgement, not the parser's.
 
+Well-scanning (multi-well) files
+--------------------------------
+The instrument's well-scanning function visits several wells in one run and
+writes them all into ONE file.  Such a file has a single binary header and a
+single ASCII metadata trailer, exactly like a one-well file; what differs is
+the payload, which holds 2 blocks per well per channel instead of 2.
+
+The blocks are NOT laid out as whole wells one after another.  They are
+grouped by data KIND across the entire run — every macrotime block first,
+then every microtime block — and within each group the order is well-major,
+channel-minor::
+
+    macro w0ch1, macro w0ch2, macro w1ch1, macro w1ch2, ... ,
+    micro w0ch1, micro w0ch2, micro w1ch1, micro w1ch2, ...
+
+which is just the single-well layout [macro Ch0, macro Ch1, micro Ch0,
+micro Ch1] with W wells substituted for one.  Each well's macrotimes restart
+from zero, so a well is self-contained: ``read_fcs_multi`` hands back one
+ordinary :class:`FCSData` per well and everything downstream treats it as it
+would a single-well file.
+
+Getting the ordering wrong here is silent rather than loud, which is why
+:func:`_group_wells` checks it instead of assuming it: reading the groups
+channel-major would pair one well's Ch1 with a different well's Ch2 and
+destroy every cross-correlation while leaving both autocorrelations intact.
+Two invariants are verified per file — each well's macrotime and microtime
+blocks must agree on photon count, and every block in the microtime group
+must be bounded by the 4096 TCSPC bins.
+
+A well has no file of its own on disk, so it is named for one: the well index
+is appended to the real file's stem (``plate.fcs`` well 3 -> ``plate_3.fcs``)
+while the directory is left alone, because the suite takes export and figure
+names from ``filepath.stem`` and writes output to ``filepath.parent``.  The
+real path stays on :attr:`FCSData.source_path`.
+
 Binary layout
 -------------
 Offset              Content
@@ -137,6 +172,10 @@ _HDR_TRUE_CLOCK_OFF = 0x22       # float64: true measured laser clock frequency 
 # The old _MARKER_THRESHOLD heuristic is removed because real macrotime
 # differences exceed any fixed threshold at low count rates.
 _MICROTIME_BINS    = 4096       # fixed by instrument (MicroTime Resolution)
+# Safety stop for the unbounded block scan a well-scanning file needs.  A
+# 384-well dual-channel run is 1536 blocks; the cap exists only so that a
+# corrupt file cannot be walked indefinitely, not as a real plate limit.
+_MAX_SCAN_BLOCKS   = 4096
 
 
 # ── Result container ─────────────────────────────────────────────────────────
@@ -177,6 +216,18 @@ class FCSData:
         attribute access never fails; use :attr:`has_ch1` / :attr:`has_ch2`
         (or :func:`require_channels`) to gate features rather than testing
         array length, which cannot tell "absent" from "dead".
+    well_index : int or None
+        Which well of a well-scanning file this dataset came from,
+        numbered from 1, or None for an ordinary single-well file.
+    well_count : int
+        How many wells the source file held; 1 for an ordinary file.
+        ``well_count > 1`` is the test for "this is one well of a plate
+        run", since *well_index* alone cannot say how many there were.
+    source_path : Path or None
+        The real file on disk.  For a well of a multi-well file this is
+        NOT :attr:`filepath`, which carries a per-well name that exists
+        only in the workspace; use *source_path* when the actual file is
+        meant and *filepath* for naming output.
     """
     filepath   : Path
     params     : dict
@@ -185,6 +236,9 @@ class FCSData:
     ch1_micro  : np.ndarray
     ch2_micro  : np.ndarray
     channels   : Tuple[int, ...] = (1, 2)
+    well_index : Optional[int] = None
+    well_count : int = 1
+    source_path: Optional[Path] = None
 
     # ── Channel availability ─────────────────────────────────────────────────
 
@@ -381,7 +435,11 @@ class FCSData:
     def __repr__(self) -> str:
         clk = self.params.get("clock_hz", float("nan"))
         lines = [
-            f"FCSData — {self.filepath.name}",
+            f"FCSData — {self.filepath.name}" + (
+                f"   (well {self.well_index} of {self.well_count}"
+                f" in {self.source_path.name})"
+                if self.well_count > 1 and self.source_path is not None
+                else ""),
             "─" * 52,
             "[ Measurement ]",
             f"  Timestamp              : {self.params.get('timestamp', 'unknown')}",
@@ -423,9 +481,11 @@ class FCSData:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def read_fcs(path: str | Path, clock_hz: Optional[float] = None) -> FCSData:
+def read_fcs(path: str | Path,
+             clock_hz: Optional[float] = None,
+             well: Optional[int] = None) -> FCSData:
     """
-    Parse a binary FCS data file and return an :class:`FCSData` object.
+    Parse a binary FCS data file and return a single :class:`FCSData`.
 
     Parameters
     ----------
@@ -437,6 +497,10 @@ def read_fcs(path: str | Path, clock_hz: Optional[float] = None) -> FCSData:
         error.  Supply the precise value from the plain-text export's
         "Laser Clock (Hz)" header line for accurate results.
         Example: ``read_fcs("data.fcs", clock_hz=20_194_704.968582)``
+    well : int, optional
+        Which well to return from a well-scanning (multi-well) file,
+        numbered from 1.  Ignored for an ordinary single-well file, whose
+        only dataset is returned whatever this is set to.
 
     Returns
     -------
@@ -446,8 +510,51 @@ def read_fcs(path: str | Path, clock_hz: Optional[float] = None) -> FCSData:
     ------
     FileNotFoundError
     ValueError
-        If the file is too small, or the data blocks match neither the
-        dual-channel (4 block) nor the single-channel (2 block) layout.
+        If the file is too small, if the data blocks match none of the
+        recognised layouts, or if the file holds several wells and *well*
+        was not given.  That last case raises rather than returning the
+        first well, because silently analysing one well of seven is a
+        mistake the caller would have no way of noticing; use
+        :func:`read_fcs_multi` for the general case.
+    """
+    datasets = read_fcs_multi(path, clock_hz=clock_hz)
+
+    if len(datasets) == 1:
+        return datasets[0]
+
+    if well is None:
+        raise ValueError(
+            f"{Path(path).name} is a well-scanning file holding "
+            f"{len(datasets)} wells, so there is no single dataset to "
+            f"return.  Call read_fcs_multi() for all of them, or pass "
+            f"well=1..{len(datasets)} to pick one."
+        )
+    if not 1 <= well <= len(datasets):
+        raise ValueError(
+            f"well={well} is out of range: {Path(path).name} holds "
+            f"{len(datasets)} wells, numbered 1..{len(datasets)}."
+        )
+    return datasets[well - 1]
+
+
+def read_fcs_multi(path: str | Path,
+                   clock_hz: Optional[float] = None) -> list[FCSData]:
+    """
+    Parse a binary FCS data file and return one :class:`FCSData` per well.
+
+    An ordinary acquisition gives a one-element list, so this is the general
+    entry point: callers that want to treat every file the same way can use
+    it unconditionally.  A file written by the instrument's well-scanning
+    function gives one element per well in acquisition order, each a
+    self-contained dataset indistinguishable downstream from a single-well
+    file (see "Well-scanning (multi-well) files" in the module docstring).
+
+    Each well's :attr:`FCSData.filepath` carries the well index appended to
+    the file's stem — ``plate.fcs`` holding three wells yields
+    ``plate_1.fcs``, ``plate_2.fcs``, ``plate_3.fcs`` — while its *parent*
+    stays the real directory, so export and figure naming stay per-well and
+    output still lands beside the original.  The real path is kept on
+    :attr:`FCSData.source_path`.
     """
     path = Path(path)
     if not path.exists():
@@ -467,64 +574,70 @@ def read_fcs(path: str | Path, clock_hz: Optional[float] = None) -> FCSData:
     meta_params = _parse_metadata(raw_bytes[meta_offset:].decode("utf-8", errors="replace"))
 
     # 3. Load all uint32 words from data region
-    data_end  = meta_offset - (meta_offset % 4)
-    all_words = np.frombuffer(raw_bytes[_DATA_START:data_end], dtype="<u4")
+    data_end   = meta_offset - (meta_offset % 4)
+    all_words  = np.frombuffer(raw_bytes[_DATA_START:data_end], dtype="<u4")
+    word_dtype = all_words.dtype
 
-    # 4. Read the length-prefixed data blocks and work out the layout.
-    #    Dual-channel:   [marker,pad, Ch0_macro, marker,pad, Ch1_macro,
-    #                     marker,pad, Ch0_micro, marker,pad, Ch1_micro]
-    #    Single-channel: [marker,pad, macro,     marker,pad, micro]
-    n_channels, blocks = _classify_blocks(_scan_blocks(all_words))
+    # 4. Read every length-prefixed data block, then work out the layout.
+    #    Single well, dual-channel:   [macro Ch0, macro Ch1, micro Ch0, micro Ch1]
+    #    Single well, single-channel: [macro, micro]
+    #    Well scan:                   every macro block, then every micro
+    #                                 block, well-major (see _group_wells)
+    blocks = _scan_blocks(all_words)
+    n_channels, wells = _resolve_layout(blocks, meta_params, path)
 
-    params: dict = {
+    # The block list owns its own copies, so let the file image go before
+    # building the datasets — a well-scanning file runs to hundreds of
+    # megabytes and there is no reason to hold two copies of it.
+    del all_words, raw_bytes
+
+    well_count = len(wells)
+    base_params: dict = {
         "clock_hz": clock_hz if clock_hz is not None else true_clock,
         **meta_params,
     }
-    empty = np.empty(0, dtype=all_words.dtype)
 
-    if n_channels == 2:
-        ch0_macro, ch1_macro, ch0_micro, ch1_micro = blocks
-        channels = (1, 2)
-    else:
-        macro, micro = blocks
-        # Which detector this is comes from the metadata, not the layout:
-        # a Ch2-only file has exactly the same two-block payload as a
-        # Ch1-only one.  Put the data on the channel it belongs to and
-        # leave the other one empty, so nothing downstream has to special-
-        # case "the single channel" — it is always Ch1 or always Ch2.
-        ch_id, note = _detect_single_channel_id(meta_params)
-        if note:
-            params["_channel_note"] = note
-        channels = (ch_id,)
-        if ch_id == 1:
-            ch0_macro, ch0_micro = macro, micro
-            ch1_macro, ch1_micro = empty, empty
-        else:
-            ch0_macro, ch0_micro = empty, empty
-            ch1_macro, ch1_micro = macro, micro
+    datasets: list[FCSData] = []
+    for index, well_blocks in enumerate(wells, start=1):
+        params = dict(base_params)
+        if well_count > 1:
+            params["well_index"]  = index
+            params["well_count"]  = well_count
+            params["source_file"] = path.name
+        arrays, channels = _assign_channels(well_blocks, n_channels,
+                                            meta_params, params, word_dtype)
+        ch0_macro, ch1_macro, ch0_micro, ch1_micro = arrays
+        datasets.append(FCSData(
+            filepath    = _well_filepath(path, index, well_count),
+            params      = params,
+            ch1_deltas  = ch0_macro,
+            ch2_deltas  = ch1_macro,
+            ch1_micro   = ch0_micro,
+            ch2_micro   = ch1_micro,
+            channels    = channels,
+            well_index  = index if well_count > 1 else None,
+            well_count  = well_count,
+            source_path = path,
+        ))
+    return datasets
 
-    # 5. Assemble result
-    return FCSData(
-        filepath   = path,
-        params     = params,
-        ch1_deltas = ch0_macro,
-        ch2_deltas = ch1_macro,
-        ch1_micro  = ch0_micro,
-        ch2_micro  = ch1_micro,
-        channels   = channels,
-    )
 
-def load_dataset(path: str | Path):
+def load_datasets(path: str | Path) -> list:
     """
-    Load any supported dataset file and return the matching container.
-    Added 24 june 2026
-    Dispatches by file type:
-      * ISS time-domain lifetime decays (``.ifx``)  -> fcs_ifx.LifetimeData
-        (an already-binned decay + IRF)
-      * binary photon-record files (``.fcs``, default) -> FCSData
+    Load any supported dataset file and return a LIST of containers.
 
-    This is the single entry point the GUI uses when adding a file to the
-    workspace, so a new file type only has to be wired in here.
+    This is the general form of :func:`load_dataset` and the entry point the
+    GUI uses when adding a file to the workspace, because one file no longer
+    means one dataset: the instrument's well-scanning function writes every
+    well of a plate run into a single ``.fcs`` file, and each well becomes a
+    workspace entry of its own.
+
+    Dispatches by file type:
+      * ISS time-domain lifetime decays (``.ifx``)  -> [fcs_ifx.LifetimeData]
+      * binary photon-record files (``.fcs``, default) -> [FCSData, ...]
+
+    An ordinary single-well file gives a one-element list, so callers do not
+    have to know which kind of file they were handed.
     """
     p = Path(path)
     # Lazy import keeps fcs_ifx optional and avoids any import-time coupling.
@@ -533,14 +646,204 @@ def load_dataset(path: str | Path):
     except Exception:
         fcs_ifx = None
     if fcs_ifx is not None and fcs_ifx.is_ifx_file(p):
-        return fcs_ifx.read_ifx(p)
-    return read_fcs(p)
+        return [fcs_ifx.read_ifx(p)]
+    return read_fcs_multi(p)
+
+
+def load_dataset(path: str | Path):
+    """
+    Load a single-dataset file and return its container.
+    Added 24 june 2026
+
+    Kept for callers that want exactly one dataset.  A well-scanning file
+    holds several, so this raises rather than handing back the first well
+    as though it were the whole file; use :func:`load_datasets` for the
+    general case.
+    """
+    datasets = load_datasets(path)
+    if len(datasets) == 1:
+        return datasets[0]
+    raise ValueError(
+        f"{Path(path).name} is a well-scanning file holding "
+        f"{len(datasets)} wells, so there is no single dataset to return.  "
+        f"Call load_datasets() to get all of them."
+    )
+
+
+def _count_metadata_channels(meta_params: dict) -> Optional[int]:
+    """
+    How many detectors the trailing ASCII metadata says were enabled.
+
+    Returns 1, 2, or None when ``[Detection Channels]`` named neither.  This
+    resolves the one genuine ambiguity in the well-scan layout: W
+    dual-channel wells and 2W single-channel wells produce block lists of
+    identical shape, and only the metadata tells them apart.
+    """
+    n = sum(1 for key in ("channel_ch1", "channel_ch2") if key in meta_params)
+    return n or None
+
+
+def _group_wells(blocks: list[np.ndarray],
+                 n_channels: int) -> Optional[list[tuple]]:
+    """
+    Group a flat block list into per-well block tuples, or return None when
+    it does not fit an *n_channels*-channel well-scan layout.
+
+    The instrument does not append complete wells one after another.  It
+    groups by data KIND across the whole run — every macrotime block first,
+    then every microtime block — each group ordered well-major and
+    channel-minor::
+
+        macro w0ch1, macro w0ch2, macro w1ch1, macro w1ch2, ... ,
+        micro w0ch1, micro w0ch2, micro w1ch1, micro w1ch2, ...
+
+    A well's tuple is reassembled in the single-well order
+    [macro Ch0, macro Ch1, micro Ch0, micro Ch1], so nothing downstream can
+    tell a well apart from a whole file.
+
+    The ordering within each group is load-bearing, not cosmetic: reading it
+    channel-major instead would pair one well's Ch1 with another well's Ch2
+    and quietly destroy every cross-correlation while leaving both
+    autocorrelations looking perfectly healthy.  Two invariants are
+    therefore checked rather than assumed — each well's macrotime and
+    microtime blocks must report the same photon count (one entry per photon
+    in each), and every block in the microtime group must be bounded by the
+    TCSPC bin count.
+    """
+    n_blocks = len(blocks)
+    per_well = 2 * n_channels            # macro + micro, for each channel
+    if n_blocks < per_well or n_blocks % per_well:
+        return None
+    n_wells = n_blocks // per_well
+    half    = n_blocks // 2
+    macro, micro = blocks[:half], blocks[half:]
+
+    if [len(b) for b in macro] != [len(b) for b in micro]:
+        return None
+    if not all(_looks_like_microtimes(b) for b in micro):
+        return None
+
+    wells = []
+    for w in range(n_wells):
+        sl = slice(w * n_channels, (w + 1) * n_channels)
+        wells.append(tuple(macro[sl]) + tuple(micro[sl]))
+    return wells
+
+
+def _resolve_layout(blocks: list[np.ndarray],
+                    meta_params: dict,
+                    path: Path) -> Tuple[int, list[tuple]]:
+    """
+    Decide how many channels *blocks* holds and split it into wells.
+
+    Returns ``(n_channels, wells)`` where *wells* is a list of block tuples
+    in the single-well order :func:`_classify_blocks` returns — four blocks
+    for a dual-channel well, two for a single-channel one.  An ordinary file
+    yields exactly one well, classified by the existing single-well logic
+    and reported exactly as before.
+
+    A file is read as a well scan only when it holds MORE blocks than one
+    well can account for, so nothing about the single-well path changes.
+    The one exception is four blocks in a file whose metadata names a single
+    detector: a single-channel well writes two blocks, so four of them is
+    two single-channel wells, not one dual-channel well.  That case has to
+    be caught here, because its block lengths are [n0, n1, n0, n1] on either
+    reading — which the dual-channel test accepts — and reading it as one
+    dual-channel well would cross-correlate two different wells against
+    each other.
+
+    If no well-scan layout fits, the single-well classifier is tried anyway,
+    so a single-well file whose footer happens to parse as one more preamble
+    still loads the way it always has.
+    """
+    n_meta = _count_metadata_channels(meta_params)
+    single_well = len(blocks) <= 4 and not (n_meta == 1 and len(blocks) == 4)
+
+    if not single_well:
+        # Trust the metadata's channel count where it gave one; with no
+        # channel named, prefer the dual-channel reading, as elsewhere.
+        for n_try in ([2, 1] if n_meta is None else [n_meta]):
+            wells = _group_wells(blocks, n_try)
+            if wells is not None:
+                return n_try, wells
+
+    try:
+        n_channels, trimmed = _classify_blocks(blocks)
+    except ValueError as exc:
+        if len(blocks) > 4:
+            raise ValueError(
+                f"{path.name}: {exc}  It does not fit the well-scan layout "
+                f"either (every macrotime block followed by every microtime "
+                f"block, two blocks per well per channel, with matching "
+                f"photon counts), so the file may be truncated or written "
+                f"by an unrecognised acquisition mode."
+            ) from exc
+        raise
+    return n_channels, [tuple(trimmed)]
+
+
+def _assign_channels(well_blocks: tuple,
+                     n_channels: int,
+                     meta_params: dict,
+                     params: dict,
+                     word_dtype) -> Tuple[tuple, Tuple[int, ...]]:
+    """
+    Put one well's blocks onto the detector channels they belong to.
+
+    Returns ``((ch0_macro, ch1_macro, ch0_micro, ch1_micro), channels)``
+    with empty arrays standing in for a channel the file never recorded, so
+    attribute access downstream never fails.  *params* may gain a
+    ``_channel_note`` entry when the single-channel identity had to be
+    guessed.
+    """
+    empty = np.empty(0, dtype=word_dtype)
+
+    if n_channels == 2:
+        ch0_macro, ch1_macro, ch0_micro, ch1_micro = well_blocks
+        return (ch0_macro, ch1_macro, ch0_micro, ch1_micro), (1, 2)
+
+    macro, micro = well_blocks
+    # Which detector this is comes from the metadata, not the layout:
+    # a Ch2-only file has exactly the same two-block payload as a
+    # Ch1-only one.  Put the data on the channel it belongs to and
+    # leave the other one empty, so nothing downstream has to special-
+    # case "the single channel" — it is always Ch1 or always Ch2.
+    ch_id, note = _detect_single_channel_id(meta_params)
+    if note:
+        params["_channel_note"] = note
+    if ch_id == 1:
+        return (macro, empty, micro, empty), (ch_id,)
+    return (empty, macro, empty, micro), (ch_id,)
+
+
+def _well_filepath(path: Path, well_index: int, well_count: int) -> Path:
+    """
+    The name a single well is known by.
+
+    A well of a plate run has no file of its own on disk, so one is named
+    for it by appending the well index to the real file's stem —
+    ``plate.fcs`` well 3 becomes ``plate_3.fcs``.  The DIRECTORY is
+    deliberately left alone: the suite derives export and figure names from
+    ``filepath.stem`` (which should differ per well) and writes output to
+    ``filepath.parent`` (which should not), so both keep working untouched.
+    An ordinary file keeps its own path exactly.
+    """
+    if well_count <= 1:
+        return path
+    return path.with_name(f"{path.stem}_{well_index}{path.suffix}")
 
 # ── Internal helpers ─────────────────────────────────────────────────────────
 
-def _scan_blocks(words: np.ndarray, max_blocks: int = 4) -> list[np.ndarray]:
+def _scan_blocks(words: np.ndarray,
+                 max_blocks: Optional[int] = None) -> list[np.ndarray]:
     """
-    Read up to *max_blocks* length-prefixed data blocks from *words*.
+    Read up to *max_blocks* length-prefixed data blocks from *words*,
+    or as many as the data region holds when *max_blocks* is None.
+
+    Scanning is unbounded by default because a well-scanning file holds 2
+    blocks per well per channel — 28 of them for a 7-well dual-channel
+    run — and the count is not known until they have been read.  Stopping
+    at four would truncate such a file to its first two wells' macrotimes.
 
     Block structure
     ---------------
@@ -576,8 +879,9 @@ def _scan_blocks(words: np.ndarray, max_blocks: int = 4) -> list[np.ndarray]:
     blocks: list[np.ndarray] = []
     pos = 0
     n   = len(words)
+    limit = _MAX_SCAN_BLOCKS if max_blocks is None else max_blocks
 
-    while len(blocks) < max_blocks:
+    while len(blocks) < limit:
         if pos + 2 > n:
             break                      # no room for another preamble
         marker = int(words[pos])
@@ -817,7 +1121,19 @@ if __name__ == "__main__":
         print("Usage: python fcs_reader.py <file.fcs> [clock_hz]")
         sys.exit(1)
     clock = float(sys.argv[2]) if len(sys.argv) > 2 else None
-    d = read_fcs(sys.argv[1], clock_hz=clock)
+    _wells = read_fcs_multi(sys.argv[1], clock_hz=clock)
+    if len(_wells) > 1:
+        print(f"Well-scanning file — {len(_wells)} wells")
+        print("─" * 52)
+        for _w in _wells:
+            _counts = "  ".join(f"Ch{_c} {len(_w.deltas(_c)):>10,}"
+                                for _c in _w.channels)
+            print(f"  {_w.filepath.name:<28s} "
+                  f"{_w.duration_s:9.3f} s   {_counts}")
+        print()
+        print("Detail for well 1 (pass well=N to read_fcs for others):")
+        print()
+    d = _wells[0]
     print(d)
     if "_clock_note" in d.params:
         print("\nNOTE:", d.params["_clock_note"])
